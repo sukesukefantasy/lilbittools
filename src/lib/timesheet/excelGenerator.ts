@@ -69,6 +69,49 @@ export function getFieldValueForMapping(
 }
 
 /**
+ * ExcelJSの共有数式(Shared Formula)の不整合をサニタイズする
+ * マスターセルが存在しない、またはクローンより上/左にない共有数式を検知し、
+ * writeBuffer() で "Shared Formula master must exist above and or left of clone" エラーが発生するのを防止する
+ */
+export function sanitizeSharedFormulas(worksheet: any): void {
+  // 1. 各セルで有効なマスター数式セル(formulaプロパティを持つセル)のアドレスと位置を記録
+  const validFormulaAddresses = new Map<string, { row: number; col: number }>();
+
+  worksheet.eachRow({ includeEmpty: false }, (row: any, rowNumber: number) => {
+    row.eachCell({ includeEmpty: false }, (cell: any, colNumber: number) => {
+      const val = cell.value;
+      if (val && typeof val === 'object' && 'formula' in val && val.formula) {
+        validFormulaAddresses.set(cell.address, {
+          row: rowNumber,
+          col: colNumber,
+        });
+      }
+    });
+  });
+
+  // 2. sharedFormula を持つセルを検査
+  worksheet.eachRow({ includeEmpty: false }, (row: any, rowNumber: number) => {
+    row.eachCell({ includeEmpty: false }, (cell: any, colNumber: number) => {
+      const val = cell.value;
+      if (val && typeof val === 'object' && 'sharedFormula' in val && val.sharedFormula) {
+        const masterAddr = val.sharedFormula;
+        const master = validFormulaAddresses.get(masterAddr);
+
+        // マスターセルが有効かつクローンセルより走査順で前(上、または同一行で左)にあるか
+        const isMasterValid =
+          master &&
+          (master.row < rowNumber || (master.row === rowNumber && master.col < colNumber));
+
+        if (!isMasterValid) {
+          // 破損または孤立した共有数式を、既存の計算結果(result)または null に置き換えてエラーを回避
+          cell.value = val.result !== undefined ? val.result : null;
+        }
+      }
+    });
+  });
+}
+
+/**
  * Excelワークブックを生成し、Blobとして返す
  */
 export async function generateExcelBlob(
@@ -126,6 +169,11 @@ export async function generateExcelBlob(
     });
 
     worksheetRow.commit();
+  });
+
+  // 共有数式のマスターセル不整合をサニタイズ（ExcelJSのクラッシュを防止）
+  workbook.worksheets.forEach((ws: any) => {
+    sanitizeSharedFormulas(ws);
   });
 
   const buffer = await workbook.xlsx.writeBuffer();
